@@ -1,0 +1,44 @@
+# Vendor installers, local builds, backups and scans share the workspace.
+# Only project files are tracked at the top level.
+/*
+!/.gitignore
+!/LICENSE
+!/README.md
+!/.github/
+!/SmartOfficeSC6012U_Mac/
+
+# macOS, editor files and build products
+.DS_Store
+._*
+*.app/
+*.o
+*.dSYM/
+build/
+bin/
+.build/
+DerivedData/
+xcuserdata/
+.env
+.env.*
+
+# Vendor packages, captures, diagnostics and exported documents
+*.iso
+*.zip
+*.tar.gz
+*.dll
+*.exe
+*.log
+*.raw
+*.rgb
+*.pdf
+*.ocr.txt
+*.pbm
+*.pgm
+*.ppm
+*.png
+*.jpg
+*.jpeg
+*.tif
+*.tiff
+output/
+tmp/

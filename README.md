@@ -4,6 +4,8 @@ An unofficial USB scanner driver, SwiftUI scanning app and command-line tool for
 
 这是一个社区开发的精益 SmartOffice SC6012U 扫描仪驱动和中文扫描应用。通过 USB 直接连接扫描仪，无需安装内核扩展或关闭系统完整性保护。
 
+目前市面上能够买到的最便宜的A3大幅面溃纸式扫描仪，二手价格100-400¥左右。此项目是其MAC驱动
+
 ## 快速开始
 
 需要 Apple Silicon Mac、macOS 13 或更高版本、Xcode Command Line Tools 和 Python 3。构建脚本会在仓库根目录生成本地签名的 `EasyScan.app`，再次构建会替换该应用。

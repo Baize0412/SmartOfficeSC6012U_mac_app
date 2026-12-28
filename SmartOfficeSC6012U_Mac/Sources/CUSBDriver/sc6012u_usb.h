@@ -72,6 +72,7 @@ typedef struct {
     uint8_t  brightness;     // 0..255 (128 = neutral)
     uint8_t  contrast;       // 0..255 (128 = neutral)
     sc6012u_dropout_t dropout;
+    bool     continuous;     // true = continuous multi-sheet ADF (SEND 0x2A/0xA1: 36 00 00 00)
 } sc6012u_scan_params_t;
 
 // Device inquiry & info
@@ -94,6 +95,7 @@ typedef struct {
     bool     paper_present;
     bool     scanner_busy;
     bool     cover_flag;
+    uint16_t ready_pages;    // BE bytes 2..3: non-zero when a sheet is ready to read
     uint32_t error_word;
     uint16_t status_code;
     uint8_t  raw_sensor[8];
@@ -159,6 +161,7 @@ int  sc6012u_read_image_chunk(sc6012u_handle_t *h,
                               uint8_t *buf,
                               uint32_t request_len,
                               uint32_t *actual_len);
+int  sc6012u_release_page(sc6012u_handle_t *h);
 int  sc6012u_eject_paper(sc6012u_handle_t *h);
 int  sc6012u_object_position(sc6012u_handle_t *h, uint8_t action);
 
@@ -167,6 +170,8 @@ void sc6012u_build_cbw(uint8_t out_cbw[SC6012U_CBW_SIZE],
                        const uint8_t cdb[12],
                        bool dir_in,
                        uint32_t tag);
+void sc6012u_build_adf_mode_payload(bool single_sheet, uint8_t out_payload[4]);
+void sc6012u_build_release_page_cdb(uint8_t out_cdb[12]);
 size_t sc6012u_build_set_window_payload(const sc6012u_scan_params_t *params,
                                         uint8_t *out_buf,
                                         size_t buf_cap);

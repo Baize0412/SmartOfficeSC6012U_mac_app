@@ -23,6 +23,8 @@ struct sc6012u_handle {
     uint16_t                     max_packet_out;
     uint32_t                     tag_counter;
     uint8_t                      last_sense[SC6012U_SENSE_SIZE];
+    uint8_t                      rx_stash[1024];
+    uint32_t                     rx_stash_len;
     sc6012u_device_info_t        info;
     sc6012u_log_cb_t             log_cb;
     void                        *log_ctx;
@@ -302,6 +304,7 @@ int sc6012u_open(sc6012u_handle_t *h) {
         return rc;
     }
 
+    h->rx_stash_len = 0;
     h->is_open = true;
     h->info.connected = true;
     drv_log(h, "[USB] 已成功打开 SmartOffice SC6012U (BulkIN=#%u, BulkOUT=#%u, IntIN=#%u)",
@@ -311,6 +314,7 @@ int sc6012u_open(sc6012u_handle_t *h) {
 
 void sc6012u_close(sc6012u_handle_t *h) {
     if (!h) return;
+    h->rx_stash_len = 0;
     if (h->intf) {
         (*h->intf)->USBInterfaceClose(h->intf);
         (*h->intf)->Release(h->intf);
@@ -354,6 +358,7 @@ int sc6012u_usb_vendor_reset(sc6012u_handle_t *h) {
     IOReturn kr = (*h->dev)->DeviceRequestTO(h->dev, &req);
     drv_log(h, "[USB] Vendor Reset (bmReq=0x50, bReq=0x66) -> 0x%08x", kr);
 
+    h->rx_stash_len = 0;
     if (h->intf) {
         (*h->intf)->ClearPipeStallBothEnds(h->intf, h->pipe_bulk_in);
         (*h->intf)->ClearPipeStallBothEnds(h->intf, h->pipe_bulk_out);
@@ -382,6 +387,60 @@ static int bulk_write(sc6012u_handle_t *h, const uint8_t *buf, uint32_t len, uin
 static int bulk_read(sc6012u_handle_t *h, uint8_t *buf, uint32_t *io_len, uint32_t timeout_ms) {
     uint32_t want = *io_len;
     uint32_t got_total = 0;
+    uint32_t max_pkt = h->max_packet_in ? (uint32_t)h->max_packet_in : 512u;
+    if (max_pkt > 1024u) max_pkt = 1024u;
+
+    // First drain any trailing bytes coalesced into an earlier short Bulk-IN packet
+    // (e.g. 14B REQUEST SENSE + 10B CSW arriving together as a single 24B USB packet).
+    if (h->rx_stash_len > 0 && want > 0) {
+        uint32_t take = h->rx_stash_len < want ? h->rx_stash_len : want;
+        memcpy(buf, h->rx_stash, take);
+        got_total += take;
+        if (take < h->rx_stash_len) {
+            memmove(h->rx_stash, h->rx_stash + take, h->rx_stash_len - take);
+            h->rx_stash_len -= take;
+        } else {
+            h->rx_stash_len = 0;
+        }
+        if (got_total == want) {
+            *io_len = got_total;
+            return SC6012U_OK;
+        }
+    }
+
+    // For short Bulk-IN reads (< wMaxPacketSize, e.g. 14B REQUEST SENSE, 10B CSW, 8B sensor),
+    // always pass a full wMaxPacketSize buffer to ReadPipeTO so macOS xHCI never raises
+    // kIOReturnOverrun (0xe00002e8), and stash any coalesced trailing bytes (such as the
+    // following 10-byte CSW) instead of discarding them.
+    uint32_t remaining = want - got_total;
+    if (remaining > 0 && remaining < max_pkt) {
+        uint8_t pkt_buf[1024];
+        UInt32 chunk = max_pkt;
+        IOReturn kr = (*h->intf)->ReadPipeTO(h->intf, h->pipe_bulk_in,
+                                             pkt_buf, &chunk,
+                                             timeout_ms, timeout_ms);
+        if (kr != kIOReturnSuccess && !(kr == kIOReturnOverrun && chunk >= remaining)) {
+            drv_log(h, "[USB] ReadPipeTO 失败: 0x%08x (req=%u, got=%u)", kr, remaining, (unsigned)chunk);
+            (*h->intf)->ClearPipeStallBothEnds(h->intf, h->pipe_bulk_in);
+            h->rx_stash_len = 0;
+            *io_len = got_total;
+            return SC6012U_ERR_IO;
+        }
+        uint32_t copy_n = chunk < remaining ? (uint32_t)chunk : remaining;
+        memcpy(buf + got_total, pkt_buf, copy_n);
+        got_total += copy_n;
+        if (chunk > remaining) {
+            uint32_t extra = (uint32_t)chunk - remaining;
+            if (extra > sizeof(h->rx_stash)) extra = sizeof(h->rx_stash);
+            memcpy(h->rx_stash, pkt_buf + remaining, extra);
+            h->rx_stash_len = extra;
+            drv_log(h, "[USB] 短包合包缓存 %u 字节供下次读取 (want=%u, got=%u)",
+                    extra, remaining, (unsigned)chunk);
+        }
+        *io_len = got_total;
+        return SC6012U_OK;
+    }
+
     while (got_total < want) {
         UInt32 chunk = want - got_total;
         if (chunk > SC6012U_MAX_BULK_CHUNK) chunk = SC6012U_MAX_BULK_CHUNK;
@@ -390,8 +449,15 @@ static int bulk_read(sc6012u_handle_t *h, uint8_t *buf, uint32_t *io_len, uint32
                                              buf + got_total, &chunk,
                                              timeout_ms, timeout_ms);
         if (kr != kIOReturnSuccess) {
+            if (kr == kIOReturnOverrun && chunk == req) {
+                drv_log(h, "[USB] ReadPipeTO Overrun 但已收满请求字节 (req=%u, got=%u)，继续",
+                        req, (unsigned)chunk);
+                got_total += chunk;
+                continue;
+            }
             drv_log(h, "[USB] ReadPipeTO 失败: 0x%08x (req=%u, got=%u)", kr, req, (unsigned)chunk);
             (*h->intf)->ClearPipeStallBothEnds(h->intf, h->pipe_bulk_in);
+            h->rx_stash_len = 0;
             *io_len = got_total;
             return SC6012U_ERR_IO;
         }
@@ -431,6 +497,10 @@ static int scsi_cmd_internal(sc6012u_handle_t *h,
                              uint32_t *data_len,
                              bool allow_sense) {
     if (!h || !h->is_open || !h->intf) return SC6012U_ERR_NO_DEVICE;
+    if (h->rx_stash_len > 0) {
+        drv_log(h, "[USB] 新 CBW 前清空残留缓存 %u 字节", h->rx_stash_len);
+        h->rx_stash_len = 0;
+    }
 
     uint8_t cbw[SC6012U_CBW_SIZE];
     sc6012u_build_cbw(cbw, cdb, dir_in, h->tag_counter);
@@ -552,6 +622,7 @@ int sc6012u_read_paper_sensor(sc6012u_handle_t *h, sc6012u_hw_status_t *status) 
     status->scanner_busy  = (buf[0] & 0x01) != 0;
     status->cover_flag    = (buf[0] & 0x02) != 0;
     status->paper_present = (buf[0] & 0x08) != 0;
+    status->ready_pages   = get_be16(buf + 2);
     return SC6012U_OK;
 }
 
@@ -567,8 +638,21 @@ int sc6012u_read_device_status(sc6012u_handle_t *h, uint16_t *out_status_code) {
     if (rc != SC6012U_OK) return rc;
 
     *out_status_code = get_be16(buf + 2);
-    drv_log(h, "[STATUS] raw=%02X %02X %02X %02X code=0x%04X", buf[0], buf[1], buf[2], buf[3], *out_status_code);
+    if (*out_status_code != 0) {
+        drv_log(h, "[STATUS] raw=%02X %02X %02X %02X code=0x%04X", buf[0], buf[1], buf[2], buf[3], *out_status_code);
+    }
     return SC6012U_OK;
+}
+
+// Exact SEND 0x2A/0xA1 payload builder matching ScanAPI_x64.dll @ 0x1800189af..0x180018af5:
+//   Single-sheet: 34 00 00 01 (ADF 0x30 | 0x04, page count = 1)
+//   Continuous:   36 00 00 00 (ADF 0x30 | 0x04 | continuous bit 0x02, page count = 0/unlimited)
+void sc6012u_build_adf_mode_payload(bool single_sheet, uint8_t out_payload[4]) {
+    if (!out_payload) return;
+    out_payload[0] = single_sheet ? 0x34 : 0x36;
+    out_payload[1] = 0x00;
+    out_payload[2] = 0x00;
+    out_payload[3] = single_sheet ? 0x01 : 0x00;
 }
 
 // Pre-SET WINDOW ADF mode selection (SEND 0x2A, dataType=0x80, qualifier=0x00A1, 4 bytes)
@@ -577,10 +661,7 @@ int sc6012u_set_adf_mode(sc6012u_handle_t *h, bool single_sheet) {
     if (!h) return SC6012U_ERR_PARAM;
     uint8_t cdb[12] = { 0x2A, 0x00, 0x80, 0x00, 0xA1, 0x00, 0x00, 0x00, 0x04, 0, 0, 0 };
     uint8_t payload[4];
-    payload[0] = 0x34; // upper nibble 0x30 = ADF source, bit 2 (0x04) set
-    payload[1] = 0x00;
-    payload[2] = 0x00;
-    payload[3] = single_sheet ? 0x01 : 0x00;
+    sc6012u_build_adf_mode_payload(single_sheet, payload);
 
     drv_log(h, "[ADF MODE] SEND 0x2A/0xA1 payload=%02X %02X %02X %02X",
             payload[0], payload[1], payload[2], payload[3]);
@@ -639,7 +720,7 @@ int sc6012u_set_window(sc6012u_handle_t *h, const sc6012u_scan_params_t *params)
     if (!h || !params) return SC6012U_ERR_PARAM;
 
     // Must select ADF mode before SET WINDOW (ScanAPI_x64.dll @ 0x1800189af)
-    int mode_rc = sc6012u_set_adf_mode(h, true);
+    int mode_rc = sc6012u_set_adf_mode(h, !params->continuous);
     if (mode_rc != SC6012U_OK) {
         drv_log(h, "[SET WINDOW] 警告: SEND 0x2A/0xA1 返回 %d，仍尝试 SET WINDOW", mode_rc);
     }
@@ -660,10 +741,10 @@ int sc6012u_set_window(sc6012u_handle_t *h, const sc6012u_scan_params_t *params)
     put_be24(cdb + 6, (uint32_t)payload_len);
 
     uint32_t len = (uint32_t)payload_len;
-    drv_log(h, "[SET WINDOW] %ux%u DPI, (%u,%u %ux%u @300dpi), mode=%d bpp=%u duplex=%d",
+    drv_log(h, "[SET WINDOW] %ux%u DPI, (%u,%u %ux%u @300dpi), mode=%d bpp=%u duplex=%d continuous=%d",
             params->dpi_x, params->dpi_y, params->x_300, params->y_300,
             params->width_300, params->height_300, (int)window.mode,
-            window.bits_per_pixel, params->duplex ? 1 : 0);
+            window.bits_per_pixel, params->duplex ? 1 : 0, params->continuous ? 1 : 0);
 
     return sc6012u_scsi_cmd(h, cdb, false, payload, &len);
 }
@@ -691,20 +772,49 @@ int sc6012u_start_scan(sc6012u_handle_t *h, bool duplex) {
     return SC6012U_ERR_BUSY;
 }
 
-// Post-SCAN wait-ready (READ 0x28, 0x80, 0x83, 8 bytes) matching 0x180015e40
+// Post-SCAN wait-ready (READ 0x28, 0x80, 0x83, 8 bytes) matching ScanAPI_x64.dll @ 0x180015e40..0x180016029:
+// Ready when (!scanner_busy && ready_pages > 0). Otherwise polls device status (0x28/0x80/0x8b) for
+// NO_PAPER (0x0303), PAPER_JAM (0x0307/0x0003), or COVER_OPEN (0x0304).
 int sc6012u_wait_scan_ready(sc6012u_handle_t *h, uint32_t timeout_ms) {
     if (!h) return SC6012U_ERR_PARAM;
     uint32_t elapsed = 0;
+    int empty_idle_polls = 0;
     while (elapsed < timeout_ms) {
         sc6012u_hw_status_t st;
         int rc = sc6012u_read_paper_sensor(h, &st);
         if (rc != SC6012U_OK) return rc;
-        if (!st.scanner_busy) {
-            drv_log(h, "[WAIT READY] 扫描仪就绪 (elapsed=%ums, sensor=%02X %02X %02X %02X %02X %02X %02X %02X)",
-                    elapsed,
+        if (!st.scanner_busy && st.ready_pages > 0) {
+            drv_log(h, "[WAIT READY] 扫描仪就绪 (elapsed=%ums, ready=%u, sensor=%02X %02X %02X %02X %02X %02X %02X %02X)",
+                    elapsed, st.ready_pages,
                     st.raw_sensor[0], st.raw_sensor[1], st.raw_sensor[2], st.raw_sensor[3],
                     st.raw_sensor[4], st.raw_sensor[5], st.raw_sensor[6], st.raw_sensor[7]);
             return SC6012U_OK;
+        }
+        uint16_t dev_status = 0;
+        if (sc6012u_read_device_status(h, &dev_status) == SC6012U_OK) {
+            if (dev_status == 0x0303) {
+                drv_log(h, "[WAIT READY] 进纸器无纸/连续扫描结束 (status=0x0303, elapsed=%ums)", elapsed);
+                return SC6012U_ERR_NO_PAPER;
+            }
+            if (dev_status == 0x0307) {
+                drv_log(h, "[WAIT READY] 检测到卡纸 (status=0x%04X, elapsed=%ums)", dev_status, elapsed);
+                return SC6012U_ERR_PAPER_JAM;
+            }
+            if (dev_status == 0x0304) {
+                drv_log(h, "[WAIT READY] 扫描仪上盖打开 (status=0x0304, elapsed=%ums)", elapsed);
+                return SC6012U_ERR_COVER_OPEN;
+            }
+        }
+        // Safety fallback: if feeder is idle, has no buffered page, and hopper sensor is empty
+        // for 300ms consecutively, treat as normal end-of-stack instead of waiting for 30s timeout.
+        if (!st.scanner_busy && st.ready_pages == 0 && !st.paper_present) {
+            if (++empty_idle_polls >= 15) {
+                drv_log(h, "[WAIT READY] 进纸器空闲且无纸 (elapsed=%ums, sensor=%02X %02X %02X %02X)",
+                        elapsed, st.raw_sensor[0], st.raw_sensor[1], st.raw_sensor[2], st.raw_sensor[3]);
+                return SC6012U_ERR_NO_PAPER;
+            }
+        } else {
+            empty_idle_polls = 0;
         }
         usleep(20000);
         elapsed += 20;
@@ -751,9 +861,43 @@ int sc6012u_read_image_chunk(sc6012u_handle_t *h,
                 *actual_len = io_len;
                 return SC6012U_ERR_END_OF_PAGE;
             }
-            if (st == 0x0307 || st == 0x0003) return SC6012U_ERR_PAPER_JAM;
+            if (st == 0x0307) return SC6012U_ERR_PAPER_JAM;
             if (st == 0x0303) return SC6012U_ERR_NO_PAPER;
+            if (st == 0x0304) return SC6012U_ERR_COVER_OPEN;
         }
+    }
+    return rc;
+}
+
+// Continuous-mode per-sheet buffer release CDB (SEND 0x2A, dataType=0x80, qualifier=0x00A2, len=2)
+// Reverse-engineered from ScanAPI_x64.dll @ 0x180016490..0x180016535
+void sc6012u_build_release_page_cdb(uint8_t out_cdb[12]) {
+    if (!out_cdb) return;
+    memset(out_cdb, 0, 12);
+    out_cdb[0] = 0x2A; // SEND
+    out_cdb[2] = 0x80; // Data type: vendor control
+    out_cdb[4] = 0xA2; // Qualifier: release/pop completed sheet from internal RAM buffer
+    out_cdb[8] = 0x02; // Transfer length: 2 bytes (00 00)
+}
+
+int sc6012u_release_page(sc6012u_handle_t *h) {
+    if (!h) return SC6012U_ERR_PARAM;
+    uint8_t cdb[12];
+    sc6012u_build_release_page_cdb(cdb);
+    uint8_t payload[2] = { 0x00, 0x00 };
+    uint32_t len = sizeof(payload);
+    drv_log(h, "[RELEASE PAGE] SEND 0x2A/0xA2 payload=00 00");
+    int rc = sc6012u_scsi_cmd(h, cdb, false, payload, &len);
+    if (rc == SC6012U_ERR_CHECK_COND) {
+        // ScanAPI_x64.dll @ 0x180016518: CHECK CONDITION on 0x2A/0xA2 signals normal end of ADF stack.
+        // Query device status to distinguish real jam/cover-open from normal end-of-batch.
+        uint16_t st = 0;
+        if (sc6012u_read_device_status(h, &st) == SC6012U_OK) {
+            if (st == 0x0307) return SC6012U_ERR_PAPER_JAM;
+            if (st == 0x0304) return SC6012U_ERR_COVER_OPEN;
+        }
+        drv_log(h, "[RELEASE PAGE] 最后一页已释放，连续进纸队列结束");
+        return SC6012U_ERR_NO_PAPER;
     }
     return rc;
 }

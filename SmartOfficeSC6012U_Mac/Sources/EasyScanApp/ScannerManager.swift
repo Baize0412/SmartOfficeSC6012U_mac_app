@@ -1,6 +1,7 @@
 import Foundation
 import AppKit
 import CoreImage
+import CoreText
 import Vision
 import UniformTypeIdentifiers
 
@@ -69,6 +70,7 @@ struct ScannedPage: Identifiable {
     var sideLabel: String
     var timestamp: Date
     var ocrText: String = ""
+    var ocrBlocks: [OCRBlock] = []
 }
 
 final class LogBridge {
@@ -119,9 +121,13 @@ final class ScannerManager: ObservableObject {
     @Published var brightness: Double = 0.0      // -50...50
     @Published var contrast: Double = 0.0        // -50...50
     @Published var threshold: Double = 128.0     // 0...255
+    @Published var removeBlackBorders: Bool = true
+    @Published var autoOrient: Bool = true
+    @Published var whitenBackground: Bool = true
     @Published var autoCropAndDeskew: Bool = true
     @Published var skipBlankPages: Bool = false
     @Published var enableOCR: Bool = true
+    @Published var searchablePDF: Bool = true
     @Published var continuousADF: Bool = true
 
     // Scanned Pages
@@ -137,6 +143,7 @@ final class ScannerManager: ObservableObject {
     private var pollTimer: Timer?
     private nonisolated static let ciContext = CIContext(options: nil)
     private let ioQueue = DispatchQueue(label: "com.plustek.sc6012u.io", qos: .userInitiated)
+    private let processingQueue = DispatchQueue(label: "com.plustek.sc6012u.processing", qos: .userInitiated)
     private let logFileURL = Bundle.main.bundleURL.deletingLastPathComponent().appendingPathComponent("easyscan_debug.log")
 
     init() {
@@ -295,10 +302,11 @@ final class ScannerManager: ObservableObject {
     func startScan() {
         guard !isScanning else { return }
         guard let connection, isConnected else {
-            statusMessage = "未检测到 SmartOffice SC6012U，请先连接 USB 线并打开扫描仪电源（或点击“离线模拟测试”体验功能）"
+            statusMessage = "未检测到 SmartOffice SC6012U，请先连接 USB 线并打开扫描仪电源（或点击“生成离线测试页”体验功能）"
             return
         }
 
+        let pagesBeforeScan = pages.count
         isScanning = true
         scanProgress = 0.05
         statusMessage = "正在发送扫描参数 (SET WINDOW)..."
@@ -317,6 +325,7 @@ final class ScannerManager: ObservableObject {
         params.contrast = UInt8(max(0, min(255, Int(128 + contrast * 2.5))))
         params.threshold = UInt8(max(0, min(255, Int(threshold))))
         params.dropout = dropout.cDropout
+        params.continuous = continuousADF
 
         let localDpi = dpi
         let localMode = colorMode
@@ -324,6 +333,9 @@ final class ScannerManager: ObservableObject {
         let localContinuous = continuousADF
         let localBrightness = brightness
         let localContrast = contrast
+        let localRemoveBorders = removeBlackBorders
+        let localAutoOrient = autoOrient
+        let localWhiten = whitenBackground
         let localAutoCrop = autoCropAndDeskew
         let localSkipBlank = skipBlankPages
         let localOCR = enableOCR
@@ -334,111 +346,203 @@ final class ScannerManager: ObservableObject {
             let h = connection.handle
             var window = settings
             var sheetCount = 0
+            let processingGroup = DispatchGroup()
+            var batchError: String?
 
-            func fail(_ message: String) {
-                DispatchQueue.main.async {
-                    self.appendLog("[ERROR] " + message)
-                    self.statusMessage = message
-                    self.isScanning = false
-                    self.scanProgress = 0
-                }
-            }
-
-            while true {
-                sheetCount += 1
-                let sheet = sheetCount
-                DispatchQueue.main.async {
-                    self.statusMessage = "正在扫描第 \(sheet) 张纸..."
-                    self.scanProgress = 0.15
-                }
-                let setup = sc6012u_set_window(h, &window)
-                guard setup == SC6012U_OK.rawValue else {
-                    fail("第 \(sheet) 张设置扫描参数失败（\(setup)），请查看诊断日志")
-                    return
-                }
+            // Continuous ADF protocol (matching ScanAPI_x64.dll):
+            // 1. Send SET WINDOW (with SEND 0x2A/0xA1 = 36 00 00 00 for continuous) ONCE per batch.
+            // 2. Send SCAN (0x1B) ONCE per batch so the ADF motor keeps running continuously.
+            // 3. Loop wait_scan_ready -> read front/back -> enqueue async image processing on
+            //    processingQueue (without blocking ioQueue!) until NO_PAPER.
+            // 4. Send OBJECT POSITION (0x31 0x01) ONCE at the end of the batch.
+            let setup = sc6012u_set_window(h, &window)
+            if setup != SC6012U_OK.rawValue {
+                batchError = "设置扫描参数失败（\(setup)），请查看诊断日志"
+            } else {
                 let start = sc6012u_start_scan(h, localDuplex)
-                guard start == SC6012U_OK.rawValue else {
+                if start != SC6012U_OK.rawValue {
                     var status: UInt16 = 0
                     _ = sc6012u_read_device_status(h, &status)
-                    fail("第 \(sheet) 张启动失败（\(start)，状态 0x\(String(format: "%04X", status))）")
-                    return
+                    batchError = "启动扫描失败（\(start)，状态 0x\(String(format: "%04X", status))）"
                 }
-                let ready = sc6012u_wait_scan_ready(h, 30000)
-                guard ready == SC6012U_OK.rawValue else {
-                    if ready == SC6012U_ERR_BUSY.rawValue { _ = sc6012u_eject_paper(h) }
-                    fail("第 \(sheet) 张等待扫描仪就绪失败（\(ready)），请检查进纸状态")
-                    return
-                }
-
-                // Vision can take seconds to warm up. Drain both sides and release
-                // the feeder before doing any image processing or OCR.
-                var images: [(image: CGImage, label: String, dpi: Int)] = []
-                var readError: String?
-                for side in 0..<(localDuplex ? 2 : 1) {
-                    let label = localDuplex ? (side == 0 ? "正面" : "背面") : "单面"
-                    let name = "第 \(sheet) 张\(label)"
-                    var frame = sc6012u_page_t()
-                    let rc = sc6012u_read_page(h, UInt8(side), &window, &frame)
-                    let info = frame.info
-                    let log = "[SCAN] \(name) layout=\(info.layout) \(info.width)×\(info.lines) px，行长 \(info.bytes_per_line)，间隔 \(info.gap)，接收 \(frame.received_bytes)/\(info.total_bytes) 字节"
-                    DispatchQueue.main.async { self.appendLog(log) }
-
-                    guard rc == SC6012U_OK.rawValue, let pixels = frame.pixels else {
-                        readError = "\(name) 读取失败（\(rc)，\(frame.received_bytes)/\(info.total_bytes) 字节），未保存该面"
-                        break
-                    }
-                    let data = Data(bytesNoCopy: pixels, count: frame.row_bytes * Int(info.lines), deallocator: .free)
-                    guard let image = Self.buildCGImage(raw: data, width: Int(info.width), height: Int(info.lines), mode: localMode) else {
-                        readError = "\(name) 图像重建失败，未保存该面"
-                        break
-                    }
-                    let actualDpi = info.dpi_x > 0 ? Int(info.dpi_x) : localDpi
-                    images.append((image, label, actualDpi))
-                }
-                let eject = sc6012u_eject_paper(h)
-                // Keep a complete front if the back failed. Do not feed another sheet.
-                while !images.isEmpty {
-                    let (image, label, dpi) = images.removeFirst()
-                    DispatchQueue.main.async {
-                        self.statusMessage = "正在处理第 \(sheet) 张\(label)..."
-                        self.scanProgress = label == "正面" ? 0.55 : 0.8
-                    }
-                    autoreleasepool {
-                        let processed = Self.postProcessImage(image, brightness: localBrightness, contrast: localContrast, autoCrop: localAutoCrop)
-                        if localSkipBlank && Self.isMostlyBlank(processed) {
-                            DispatchQueue.main.async { self.appendLog("[过滤] 自动跳过空白页（第 \(sheet) 张\(label)）") }
-                            return
-                        }
-                        let ocr = localOCR ? Self.performOCR(cgImage: processed) : ""
-                        DispatchQueue.main.async {
-                            let nsImage = NSImage(cgImage: processed, size: NSSize(width: processed.width, height: processed.height))
-                            let page = ScannedPage(image: nsImage, dpi: dpi, sideLabel: label, timestamp: Date(), ocrText: ocr)
-                            self.pages.append(page)
-                            self.selectedPageID = page.id
-                        }
-                    }
-                }
-                if let readError {
-                    fail(readError)
-                    return
-                }
-                guard eject == SC6012U_OK.rawValue else {
-                    fail("第 \(sheet) 张已读完，退纸失败（\(eject)），请检查扫描仪")
-                    return
-                }
-                if !localContinuous { break }
-                var hw = sc6012u_hw_status_t()
-                let sensor = sc6012u_read_paper_sensor(h, &hw)
-                guard sensor == SC6012U_OK.rawValue else {
-                    fail("第 \(sheet) 张已读完，检测下一张纸失败（\(sensor)）")
-                    return
-                }
-                if !hw.paper_present { break }
             }
-            DispatchQueue.main.async {
-                self.isScanning = false
-                self.scanProgress = 1.0
-                self.statusMessage = "扫描完成，当前共 \(self.pages.count) 页"
+
+            if batchError == nil {
+                while true {
+                    sheetCount += 1
+                    let sheet = sheetCount
+                    DispatchQueue.main.async {
+                        self.statusMessage = "正在连续扫描第 \(sheet) 张纸..."
+                        self.scanProgress = min(0.92, 0.15 + Double(sheet) * 0.05)
+                    }
+
+                    let ready = sc6012u_wait_scan_ready(h, 30000)
+                    if ready == SC6012U_ERR_NO_PAPER.rawValue {
+                        if sheet == 1 {
+                            batchError = "进纸器无纸，请先在 ADF 放入纸张"
+                        } else {
+                            let doneCount = sheet - 1
+                            DispatchQueue.main.async {
+                                self.appendLog("[SCAN] 连续进纸完成，共扫描 \(doneCount) 张纸")
+                            }
+                        }
+                        break
+                    }
+                    if ready == SC6012U_ERR_PAPER_JAM.rawValue {
+                        batchError = "第 \(sheet) 张检测到卡纸，请取出纸张后重试"
+                        break
+                    }
+                    if ready == SC6012U_ERR_COVER_OPEN.rawValue {
+                        batchError = "扫描仪上盖未合紧，请合上后重试"
+                        break
+                    }
+                    guard ready == SC6012U_OK.rawValue else {
+                        batchError = "第 \(sheet) 张等待扫描仪就绪失败（\(ready)），请检查进纸状态"
+                        break
+                    }
+
+                    // Drain both sides immediately on ioQueue and hand off to processingQueue
+                    // so the scanner's internal buffer never stalls while CPU/Vision processes sheet N.
+                    var readError: String?
+                    var rawSides: [(cgImage: CGImage, dpi: Int, label: String)] = []
+                    for side in 0..<(localDuplex ? 2 : 1) {
+                        let label = localDuplex ? (side == 0 ? "正面" : "背面") : "单面"
+                        let name = "第 \(sheet) 张\(label)"
+                        var frame = sc6012u_page_t()
+                        let rc = sc6012u_read_page(h, UInt8(side), &window, &frame)
+                        let info = frame.info
+                        let log = "[SCAN] \(name) layout=\(info.layout) \(info.width)×\(info.lines) px，行长 \(info.bytes_per_line)，间隔 \(info.gap)，接收 \(frame.received_bytes)/\(info.total_bytes) 字节"
+                        DispatchQueue.main.async { self.appendLog(log) }
+
+                        guard rc == SC6012U_OK.rawValue, let pixels = frame.pixels else {
+                            readError = "\(name) 读取失败（\(rc)，\(frame.received_bytes)/\(info.total_bytes) 字节），未保存该面"
+                            break
+                        }
+                        let data = Data(bytesNoCopy: pixels, count: frame.row_bytes * Int(info.lines), deallocator: .free)
+                        guard let image = Self.buildCGImage(raw: data, width: Int(info.width), height: Int(info.lines), mode: localMode) else {
+                            readError = "\(name) 图像重建失败，未保存该面"
+                            break
+                        }
+                        let actualDpi = info.dpi_x > 0 ? Int(info.dpi_x) : localDpi
+                        rawSides.append((cgImage: image, dpi: actualDpi, label: label))
+                    }
+
+                    // Hand the whole sheet (front+back) to processingQueue as one unit so
+                    // ioQueue immediately releases the hardware buffer and feeds sheet N+1.
+                    let expectedSides = localDuplex ? 2 : 1
+                    let incompleteDuplex = (readError != nil && rawSides.count < expectedSides)
+                    if !rawSides.isEmpty && !incompleteDuplex {
+                        let sheetRaw = rawSides
+                        processingGroup.enter()
+                        self.processingQueue.async {
+                            autoreleasepool {
+                                var processedUI: [(cgImage: CGImage, dpi: Int, label: String, ocrText: String, ocrBlocks: [OCRBlock])] = []
+                                for item in sheetRaw {
+                                    var processed = Self.postProcessImage(
+                                        item.cgImage,
+                                        brightness: localBrightness,
+                                        contrast: localContrast,
+                                        removeBlackBorders: localRemoveBorders,
+                                        whitenBackground: localWhiten,
+                                        autoCrop: localAutoCrop
+                                    )
+                                    if localSkipBlank && Self.isMostlyBlank(processed) {
+                                        let skippedLabel = item.label
+                                        DispatchQueue.main.async {
+                                            self.appendLog("[过滤] 自动跳过空白页（第 \(sheet) 张\(skippedLabel)）")
+                                        }
+                                        continue
+                                    }
+                                    if localAutoOrient {
+                                        let oriented = ImageEnhancer.autoOrient(processed)
+                                        processed = oriented.image
+                                        if oriented.rotatedDegreesCW != 0 {
+                                            let deg = oriented.rotatedDegreesCW
+                                            let rotLabel = item.label
+                                            DispatchQueue.main.async {
+                                                self.appendLog("[纠偏] 第 \(sheet) 张\(rotLabel)已自动顺时针旋转 \(deg)°")
+                                            }
+                                        }
+                                    }
+                                    let ocrResult = localOCR ? ImageEnhancer.recognizeText(in: processed) : (text: "", blocks: [])
+                                    processedUI.append((cgImage: processed, dpi: item.dpi, label: item.label, ocrText: ocrResult.text, ocrBlocks: ocrResult.blocks))
+                                }
+
+                                DispatchQueue.main.async {
+                                    for p in processedUI {
+                                        let nsImage = NSImage(cgImage: p.cgImage, size: NSSize(width: p.cgImage.width, height: p.cgImage.height))
+                                        let page = ScannedPage(image: nsImage, dpi: p.dpi, sideLabel: p.label, timestamp: Date(), ocrText: p.ocrText, ocrBlocks: p.ocrBlocks)
+                                        self.pages.append(page)
+                                        self.selectedPageID = page.id
+                                    }
+                                    processingGroup.leave()
+                                }
+                            }
+                        }
+                    } else if incompleteDuplex {
+                        DispatchQueue.main.async {
+                            self.appendLog("[SCAN] 第 \(sheet) 张双面读取不完整（仅收到 \(rawSides.count)/\(expectedSides) 面），已丢弃该张，请重新放入扫描")
+                        }
+                    }
+
+                    if let readError {
+                        batchError = readError
+                        break
+                    }
+                    if !localContinuous { break }
+
+                    // Pop the completed sheet from the scanner's internal RAM ring buffer
+                    // (ScanAPI_x64.dll @ 0x180016490: SEND 0x2A/0xA2, payload 00 00)
+                    // so ready_pages decrements and the ADF keeps feeding without stalling.
+                    let releaseRc = sc6012u_release_page(h)
+                    if releaseRc == SC6012U_ERR_NO_PAPER.rawValue {
+                        DispatchQueue.main.async {
+                            self.appendLog("[SCAN] 连续进纸完成，共扫描 \(sheet) 张纸")
+                        }
+                        break
+                    }
+                    if releaseRc == SC6012U_ERR_PAPER_JAM.rawValue {
+                        batchError = "第 \(sheet) 张后检测到卡纸，请取出纸张后重试"
+                        break
+                    }
+                    if releaseRc == SC6012U_ERR_COVER_OPEN.rawValue {
+                        batchError = "扫描仪上盖未合紧，请合上后重试"
+                        break
+                    }
+                    if releaseRc != SC6012U_OK.rawValue {
+                        batchError = "第 \(sheet) 张释放扫描仪缓存失败（\(releaseRc)），已中止连续扫描"
+                        break
+                    }
+                }
+            }
+
+            // Finish batch: stop/eject feeder ONCE after all sheets are read (or on error).
+            let eject = sc6012u_eject_paper(h)
+            if batchError == nil && eject != SC6012U_OK.rawValue {
+                batchError = "所有纸张已读完，退纸结束指令失败（\(eject)），请检查扫描仪"
+            }
+
+            if batchError == nil {
+                DispatchQueue.main.async {
+                    self.statusMessage = "进纸完成，正在完成页面后处理..."
+                    self.scanProgress = 0.95
+                }
+            }
+
+            let finalError = batchError
+            processingGroup.notify(queue: .main) {
+                MainActor.assumeIsolated {
+                    self.isScanning = false
+                    let addedCount = max(0, self.pages.count - pagesBeforeScan)
+                    if let finalError {
+                        self.appendLog("[ERROR] " + finalError)
+                        self.statusMessage = finalError
+                        self.scanProgress = 0
+                    } else {
+                        self.scanProgress = 1.0
+                        self.statusMessage = "扫描完成，本次新增 \(addedCount) 页，当前共 \(self.pages.count) 页"
+                    }
+                }
             }
         }
     }
@@ -491,14 +595,14 @@ final class ScannerManager: ObservableObject {
         NSGraphicsContext.restoreGraphicsState()
 
         if let cg = rep.cgImage {
-            let processed = Self.postProcessImage(cg, brightness: brightness, contrast: contrast, autoCrop: false)
+            let processed = Self.postProcessImage(cg, brightness: brightness, contrast: contrast, removeBlackBorders: false, whitenBackground: false, autoCrop: false)
             let img = NSImage(cgImage: processed, size: NSSize(width: processed.width, height: processed.height))
-            let ocr = enableOCR ? Self.performOCR(cgImage: processed) : ""
-            let page = ScannedPage(image: img, dpi: dpi, sideLabel: "离线测试页", timestamp: Date(), ocrText: ocr)
+            let ocrResult = enableOCR ? ImageEnhancer.recognizeText(in: processed) : (text: "", blocks: [])
+            let page = ScannedPage(image: img, dpi: dpi, sideLabel: "离线测试页", timestamp: Date(), ocrText: ocrResult.text, ocrBlocks: ocrResult.blocks)
             pages.append(page)
             selectedPageID = page.id
-            statusMessage = "已生成离线测试页（可测试旋转、OCR、多页 PDF 导出）"
-            appendLog("[TEST] 已生成离线测试页 (\(width)x\(height))，OCR 识别字数: \(ocr.count)")
+            statusMessage = "已生成离线测试页（可测试旋转、OCR、双层 PDF 导出与分享）"
+            appendLog("[TEST] 已生成离线测试页 (\(width)x\(height))，OCR 识别字数: \(ocrResult.text.count)")
         }
     }
 
@@ -518,18 +622,28 @@ final class ScannerManager: ObservableObject {
                        provider: provider, decode: decode, shouldInterpolate: false, intent: .defaultIntent)
     }
 
-    nonisolated static func postProcessImage(_ cgImage: CGImage, brightness: Double, contrast: Double, autoCrop: Bool) -> CGImage {
-        if !autoCrop && abs(brightness) <= 0.5 && abs(contrast) <= 0.5 { return cgImage }
-        var ci = CIImage(cgImage: cgImage)
+    nonisolated static func postProcessImage(_ cgImage: CGImage, brightness: Double, contrast: Double, removeBlackBorders: Bool = true, whitenBackground: Bool = false, autoCrop: Bool) -> CGImage {
+        if !removeBlackBorders && !whitenBackground && !autoCrop && abs(brightness) <= 0.5 && abs(contrast) <= 0.5 { return cgImage }
+        var workingCG = cgImage
         if abs(brightness) > 0.5 || abs(contrast) > 0.5 {
+            let ci = CIImage(cgImage: workingCG)
             if let f = CIFilter(name: "CIColorControls") {
                 f.setValue(ci, forKey: kCIInputImageKey)
                 f.setValue(brightness / 100.0, forKey: kCIInputBrightnessKey)
                 f.setValue(1.0 + contrast / 100.0, forKey: kCIInputContrastKey)
-                if let out = f.outputImage { ci = out }
+                if let out = f.outputImage, let rendered = ciContext.createCGImage(out, from: out.extent) {
+                    workingCG = rendered
+                }
             }
         }
-        if autoCrop {
+        var didRemoveBorders = false
+        if removeBlackBorders,
+           let trimmed = BorderRemover.removeBlackBorders(from: workingCG, context: ciContext) {
+            workingCG = trimmed
+            didRemoveBorders = true
+        }
+        if !didRemoveBorders && autoCrop {
+            let ci = CIImage(cgImage: workingCG)
             let detector = CIDetector(ofType: CIDetectorTypeRectangle, context: ciContext,
                                       options: [CIDetectorAccuracy: CIDetectorAccuracyHigh])
             // An ADF scan spans the feed length. Avoid turning a small table
@@ -546,14 +660,20 @@ final class ScannerManager: ObservableObject {
                         // Keep fully covered pixels. Rounding the fractional edge out
                         // leaves a translucent line that some viewers render black.
                         let r = out.extent
-                        ci = out.cropped(to: CGRect(x: ceil(r.minX), y: ceil(r.minY),
-                                                    width: floor(r.maxX) - ceil(r.minX),
-                                                    height: floor(r.maxY) - ceil(r.minY)))
+                        let cropped = out.cropped(to: CGRect(x: ceil(r.minX), y: ceil(r.minY),
+                                                             width: floor(r.maxX) - ceil(r.minX),
+                                                             height: floor(r.maxY) - ceil(r.minY)))
+                        if let rendered = ciContext.createCGImage(cropped, from: cropped.extent) {
+                            workingCG = rendered
+                        }
                     }
                 }
             }
         }
-        return ciContext.createCGImage(ci, from: ci.extent) ?? cgImage
+        if whitenBackground {
+            workingCG = ImageEnhancer.whitenBackground(workingCG)
+        }
+        return workingCG
     }
 
     nonisolated static func isMostlyBlank(_ cgImage: CGImage) -> Bool {
@@ -603,10 +723,95 @@ final class ScannerManager: ObservableObject {
         guard let id = selectedPageID, let idx = pages.firstIndex(where: { $0.id == id }) else { return }
         let old = pages[idx].image
         guard let image = old.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return }
-        let oriented = CIImage(cgImage: image).oriented(clockwise ? .right : .left)
-        if let cg = Self.ciContext.createCGImage(oriented, from: oriented.extent) {
+        if let cg = ImageEnhancer.rotate(image, clockwiseDegrees: clockwise ? 90 : 270) {
             pages[idx].image = NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
+            if enableOCR {
+                let res = ImageEnhancer.recognizeText(in: cg)
+                pages[idx].ocrText = res.text
+                pages[idx].ocrBlocks = res.blocks
+            } else {
+                pages[idx].ocrBlocks = []
+            }
         }
+    }
+
+    func autoOrientSelected() {
+        guard let id = selectedPageID, let idx = pages.firstIndex(where: { $0.id == id }) else { return }
+        guard let cg = pages[idx].image.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return }
+        let res = ImageEnhancer.autoOrient(cg)
+        if res.rotatedDegreesCW != 0 {
+            pages[idx].image = NSImage(cgImage: res.image, size: NSSize(width: res.image.width, height: res.image.height))
+            if enableOCR {
+                let ocr = ImageEnhancer.recognizeText(in: res.image)
+                pages[idx].ocrText = ocr.text
+                pages[idx].ocrBlocks = ocr.blocks
+            } else {
+                pages[idx].ocrBlocks = []
+            }
+            let msg = "第 \(idx + 1) 页已自动顺时针旋转 \(res.rotatedDegreesCW)°"
+            statusMessage = msg
+            appendLog("[ORIENT] " + msg)
+        } else {
+            statusMessage = "第 \(idx + 1) 页方向已正，无需旋转"
+        }
+    }
+
+    func whitenSelected() {
+        guard let id = selectedPageID, let idx = pages.firstIndex(where: { $0.id == id }) else { return }
+        guard let cg = pages[idx].image.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return }
+        let whitened = ImageEnhancer.whitenBackground(cg)
+        pages[idx].image = NSImage(cgImage: whitened, size: NSSize(width: whitened.width, height: whitened.height))
+        if enableOCR {
+            let ocr = ImageEnhancer.recognizeText(in: whitened)
+            pages[idx].ocrText = ocr.text
+            pages[idx].ocrBlocks = ocr.blocks
+        }
+        statusMessage = "已对第 \(idx + 1) 页执行去底灰漂白"
+        appendLog("[WHITEN] " + statusMessage)
+    }
+
+    func removeBlackBordersSelected() {
+        guard let id = selectedPageID, let idx = pages.firstIndex(where: { $0.id == id }) else { return }
+        guard let cg = pages[idx].image.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return }
+        let oldSize = "\(cg.width)×\(cg.height)"
+        if let trimmed = BorderRemover.removeBlackBorders(from: cg, context: Self.ciContext) {
+            pages[idx].image = NSImage(cgImage: trimmed, size: NSSize(width: trimmed.width, height: trimmed.height))
+            if enableOCR {
+                let ocr = ImageEnhancer.recognizeText(in: trimmed)
+                pages[idx].ocrText = ocr.text
+                pages[idx].ocrBlocks = ocr.blocks
+            } else {
+                pages[idx].ocrBlocks = []
+            }
+            let msg = "已去除第 \(idx + 1) 页黑边 (\(oldSize) → \(trimmed.width)×\(trimmed.height))"
+            statusMessage = msg
+            appendLog("[CROP] " + msg)
+        } else {
+            statusMessage = "第 \(idx + 1) 页未检测到明显黑边"
+        }
+    }
+
+    func removeBlackBordersAll() {
+        guard !pages.isEmpty else { return }
+        var trimmedCount = 0
+        for idx in pages.indices {
+            guard let cg = pages[idx].image.cgImage(forProposedRect: nil, context: nil, hints: nil) else { continue }
+            if let trimmed = BorderRemover.removeBlackBorders(from: cg, context: Self.ciContext) {
+                pages[idx].image = NSImage(cgImage: trimmed, size: NSSize(width: trimmed.width, height: trimmed.height))
+                if enableOCR {
+                    let ocr = ImageEnhancer.recognizeText(in: trimmed)
+                    pages[idx].ocrText = ocr.text
+                    pages[idx].ocrBlocks = ocr.blocks
+                } else {
+                    pages[idx].ocrBlocks = []
+                }
+                trimmedCount += 1
+            }
+        }
+        statusMessage = trimmedCount > 0
+            ? "已自动去除 \(trimmedCount)/\(pages.count) 页黑边"
+            : "所有页面均未检测到明显黑边"
+        appendLog("[CROP] " + statusMessage)
     }
 
     func deleteSelected() {
@@ -625,7 +830,7 @@ final class ScannerManager: ObservableObject {
 
     // Supply Quartz with JPEG-backed images so large ADF batches do not
     // embed uncompressed RGB data. Keep monochrome rasters lossless.
-    private static func pdfImage(_ image: CGImage) -> CGImage {
+    private nonisolated static func pdfImage(_ image: CGImage) -> CGImage {
         guard image.bitsPerPixel >= 24,
               let data = NSBitmapImageRep(cgImage: image).representation(using: .jpeg, properties: [.compressionFactor: 0.92]),
               let provider = CGDataProvider(data: data as CFData),
@@ -635,7 +840,9 @@ final class ScannerManager: ObservableObject {
     }
 
     // A PDF point is 1/72 inch. Keep the original pixels, including after rotation.
-    static func writePDF(_ pages: [ScannedPage], to url: URL) throws {
+    // When searchable == true and ocrBlocks are present, embed an invisible CoreText layer
+    // aligned to each recognized line so macOS Preview/Spotlight can search and copy text.
+    static func writePDF(_ pages: [ScannedPage], to url: URL, searchable: Bool = true) throws {
         let bytes = NSMutableData()
         guard !pages.isEmpty, let consumer = CGDataConsumer(data: bytes as CFMutableData),
               let pdf = CGContext(consumer: consumer, mediaBox: nil, nil) else {
@@ -649,11 +856,44 @@ final class ScannerManager: ObservableObject {
             var rect = CGRect(x: 0, y: 0, width: CGFloat(image.width) * scale, height: CGFloat(image.height) * scale)
             let box = Data(bytes: &rect, count: MemoryLayout<CGRect>.size)
             pdf.beginPDFPage([kCGPDFContextMediaBox: box] as CFDictionary)
-            autoreleasepool { pdf.draw(pdfImage(image), in: rect) }
+            autoreleasepool {
+                pdf.draw(pdfImage(image), in: rect)
+                if searchable && !page.ocrBlocks.isEmpty {
+                    drawInvisibleTextLayer(page.ocrBlocks, pageRect: rect, in: pdf)
+                }
+            }
             pdf.endPDFPage()
         }
         pdf.closePDF()
         try (bytes as Data).write(to: url, options: .atomic)
+    }
+
+    private static func drawInvisibleTextLayer(_ blocks: [OCRBlock], pageRect: CGRect, in pdf: CGContext) {
+        pdf.saveGState()
+        pdf.setTextDrawingMode(.invisible)
+        for block in blocks {
+            let text = block.text
+            guard !text.isEmpty else { continue }
+            let bx = block.boundingBox.minX * pageRect.width
+            let by = block.boundingBox.minY * pageRect.height
+            let bw = block.boundingBox.width * pageRect.width
+            let bh = block.boundingBox.height * pageRect.height
+            guard bw > 1, bh > 1 else { continue }
+
+            let baseFontSize = max(4.0, bh * 0.85)
+            var font = CTFontCreateWithName("PingFangSC-Regular" as CFString, baseFontSize, nil)
+            var line = CTLineCreateWithAttributedString(NSAttributedString(string: text, attributes: [.font: font]))
+            let baseWidth = CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil))
+            if baseWidth > bw && baseWidth > 1.0 {
+                let fittedSize = max(3.0, baseFontSize * (bw / baseWidth))
+                font = CTFontCreateWithName("PingFangSC-Regular" as CFString, fittedSize, nil)
+                line = CTLineCreateWithAttributedString(NSAttributedString(string: text, attributes: [.font: font]))
+            }
+
+            pdf.textMatrix = CGAffineTransform(translationX: bx, y: by + bh * 0.12)
+            CTLineDraw(line, pdf)
+        }
+        pdf.restoreGState()
     }
 
     func exportPDF() {
@@ -663,9 +903,11 @@ final class ScannerManager: ObservableObject {
         panel.nameFieldStringValue = "SmartOffice_Scan_\(Self.dateStamp()).pdf"
         if panel.runModal() == .OK, let url = panel.url {
             do {
-                try Self.writePDF(pages, to: url)
-                statusMessage = "已导出多页 PDF: \(url.lastPathComponent)"
-                appendLog("[EXPORT] PDF 已保存至 \(url.path)")
+                try Self.writePDF(pages, to: url, searchable: searchablePDF)
+                statusMessage = searchablePDF
+                    ? "已导出双层可搜索 PDF: \(url.lastPathComponent)"
+                    : "已导出多页 PDF: \(url.lastPathComponent)"
+                appendLog("[EXPORT] PDF 已保存至 \(url.path) (双层可搜索=\(searchablePDF))")
                 if enableOCR && pages.contains(where: { !$0.ocrText.isEmpty }) {
                     let allText = pages.enumerated().map { "--- 第 \($0.offset + 1) 页 ---\n\($0.element.ocrText)" }.joined(separator: "\n\n")
                     let txtUrl = url.deletingPathExtension().appendingPathExtension("ocr.txt")
@@ -682,6 +924,58 @@ final class ScannerManager: ObservableObject {
                 appendLog("[EXPORT] " + statusMessage)
             }
         }
+    }
+
+    // MARK: - Native macOS Sharing (WeChat / QQ / Telegram / AirDrop / Mail ...)
+
+    private func prepareSharePDF() -> URL? {
+        guard !pages.isEmpty else { return nil }
+        let shareDir = FileManager.default.temporaryDirectory.appendingPathComponent("EasyScanShare", isDirectory: true)
+        try? FileManager.default.createDirectory(at: shareDir, withIntermediateDirectories: true)
+        let pdfURL = shareDir.appendingPathComponent("SmartOffice_Scan_\(Self.dateStamp()).pdf")
+        do {
+            try Self.writePDF(pages, to: pdfURL, searchable: searchablePDF)
+            return pdfURL
+        } catch {
+            statusMessage = "生成分享 PDF 失败：\(error.localizedDescription)"
+            appendLog("[SHARE] " + statusMessage)
+            return nil
+        }
+    }
+
+    func shareViaSystemPicker() {
+        guard let pdfURL = prepareSharePDF() else { return }
+        guard let window = NSApp.keyWindow ?? NSApp.mainWindow,
+              let contentView = window.contentView else {
+            statusMessage = "无法打开系统分享面板"
+            return
+        }
+        let screenPoint = NSEvent.mouseLocation
+        let windowPoint = window.convertPoint(fromScreen: screenPoint)
+        let viewPoint = contentView.convert(windowPoint, from: nil)
+        let anchorRect = NSRect(x: max(16, min(contentView.bounds.width - 16, viewPoint.x)),
+                                y: max(16, min(contentView.bounds.height - 16, viewPoint.y)),
+                                width: 1, height: 1)
+        let picker = NSSharingServicePicker(items: [pdfURL])
+        picker.show(relativeTo: anchorRect, of: contentView, preferredEdge: .minY)
+        statusMessage = "已打开系统分享菜单（可选择微信、QQ、Telegram、隔空投送等）"
+        appendLog("[SHARE] 已调用系统分享面板: \(pdfURL.lastPathComponent)")
+    }
+
+    func copyPDFToPasteboard() {
+        guard let pdfURL = prepareSharePDF() else { return }
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.writeObjects([pdfURL as NSURL])
+        statusMessage = "已复制 PDF 文件到剪贴板 — 可在微信 / QQ / Telegram 聊天窗口直接 ⌘V 粘贴发送"
+        appendLog("[SHARE] 已复制 PDF 至剪贴板: \(pdfURL.path)")
+    }
+
+    func revealSharePDFInFinder() {
+        guard let pdfURL = prepareSharePDF() else { return }
+        NSWorkspace.shared.activateFileViewerSelecting([pdfURL])
+        statusMessage = "已在访达中定位 PDF，可直接拖拽到微信 / QQ / Telegram 发送"
+        appendLog("[SHARE] 已在访达中显示: \(pdfURL.path)")
     }
 
     func exportImages(asJPEG: Bool) {

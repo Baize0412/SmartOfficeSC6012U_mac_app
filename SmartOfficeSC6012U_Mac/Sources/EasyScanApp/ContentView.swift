@@ -66,11 +66,32 @@ struct ContentView: View {
             }
 
             Menu {
-                Button("导出多页 PDF (+OCR 文本)...") { manager.exportPDF() }
+                Button("导出双层可搜索 PDF (+OCR 文本)...") { manager.exportPDF() }
                 Button("批量导出 JPEG 图片...") { manager.exportImages(asJPEG: true) }
                 Button("批量导出 PNG 图片...") { manager.exportImages(asJPEG: false) }
             } label: {
-                Label("导出", systemImage: "square.and.arrow.up")
+                Label("导出", systemImage: "square.and.arrow.down")
+            }
+            .disabled(manager.pages.isEmpty || manager.isScanning)
+
+            Menu {
+                Button {
+                    manager.shareViaSystemPicker()
+                } label: {
+                    Label("系统分享 (微信 / QQ / Telegram / 隔空投送…)", systemImage: "square.and.arrow.up")
+                }
+                Button {
+                    manager.copyPDFToPasteboard()
+                } label: {
+                    Label("复制 PDF 文件 (聊天窗口 ⌘V 直接发送)", systemImage: "doc.on.doc")
+                }
+                Button {
+                    manager.revealSharePDFInFinder()
+                } label: {
+                    Label("在访达中显示 PDF (拖拽发送)", systemImage: "folder")
+                }
+            } label: {
+                Label("分享", systemImage: "square.and.arrow.up")
             }
             .disabled(manager.pages.isEmpty || manager.isScanning)
 
@@ -160,9 +181,15 @@ struct ContentView: View {
                             }
                         }
 
+                        Toggle("自动去除黑边", isOn: $manager.removeBlackBorders)
+                        Toggle("自动文字方向校正", isOn: $manager.autoOrient)
+                        Toggle("文档去底灰漂白", isOn: $manager.whitenBackground)
                         Toggle("自动裁边与透视纠偏", isOn: $manager.autoCropAndDeskew)
                         Toggle("自动跳过空白页", isOn: $manager.skipBlankPages)
                         Toggle("启用 macOS Vision 中英文 OCR", isOn: $manager.enableOCR)
+                        if manager.enableOCR {
+                            Toggle("导出双层可搜索 PDF", isOn: $manager.searchablePDF)
+                        }
                     }
                     .padding(.vertical, 4)
                 }
@@ -204,6 +231,21 @@ struct ContentView: View {
                         .font(.caption)
                         .foregroundColor(.secondary)
                     Spacer()
+                    Button(action: { manager.removeBlackBordersSelected() }) {
+                        Label("去黑边", systemImage: "crop")
+                    }
+                    .controlSize(.small)
+                    .help("去除当前页扫描黑边并纠偏")
+                    Button(action: { manager.autoOrientSelected() }) {
+                        Label("自动转正", systemImage: "text.viewfinder")
+                    }
+                    .controlSize(.small)
+                    .help("识别文字方向并自动旋转至正向")
+                    Button(action: { manager.whitenSelected() }) {
+                        Label("去底灰", systemImage: "sun.max")
+                    }
+                    .controlSize(.small)
+                    .help("漂白纸张灰底并抑制背面透字")
                     Button(action: { manager.rotateSelected(clockwise: false) }) {
                         Image(systemName: "rotate.left")
                     }.help("逆时针旋转 90°")
@@ -284,6 +326,9 @@ struct ContentView: View {
                     .font(.caption.bold())
                 Spacer()
                 if !manager.pages.isEmpty {
+                    Button("全部去黑边") { manager.removeBlackBordersAll() }
+                        .buttonStyle(.borderless)
+                        .font(.caption)
                     Button("清空") { manager.clearAllPages() }
                         .buttonStyle(.borderless)
                         .font(.caption)

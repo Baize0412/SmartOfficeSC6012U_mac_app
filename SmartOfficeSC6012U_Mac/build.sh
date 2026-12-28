@@ -31,6 +31,8 @@ cp "$ROOT_DIR/bin/sc6012u-cli" "$APP_BUNDLE/Contents/MacOS/sc6012u-cli"
 echo "[3/5] 编译原生 SwiftUI 应用 EasyScan..."
 swiftc -O -target arm64-apple-macos13.0 \
     -import-objc-header "$ROOT_DIR/Sources/EasyScanApp/Bridging-Header.h" \
+    "$ROOT_DIR/Sources/EasyScanApp/BorderRemover.swift" \
+    "$ROOT_DIR/Sources/EasyScanApp/ImageEnhancer.swift" \
     "$ROOT_DIR/Sources/EasyScanApp/ScannerManager.swift" \
     "$ROOT_DIR/Sources/EasyScanApp/ContentView.swift" \
     "$ROOT_DIR/Sources/EasyScanApp/EasyScanApp.swift" \
@@ -39,6 +41,7 @@ swiftc -O -target arm64-apple-macos13.0 \
     -framework SwiftUI \
     -framework AppKit \
     -framework CoreImage \
+    -framework CoreText \
     -framework PDFKit \
     -framework Vision \
     -framework UniformTypeIdentifiers \

@@ -65,6 +65,20 @@ static int run_selftest(void) {
     assert(buf[8 + 50 + 43] == 0x21);   // Red dropout + back-side bit 0
     printf("[PASS] SET WINDOW 双面 (108B / 0x6C) + 背面标志/滤色校验通过\n");
 
+    // 3b. Verify ADF mode payloads (single-sheet vs continuous)
+    uint8_t adf_single[4] = {0}, adf_cont[4] = {0};
+    sc6012u_build_adf_mode_payload(true, adf_single);
+    sc6012u_build_adf_mode_payload(false, adf_cont);
+    assert(adf_single[0] == 0x34 && adf_single[1] == 0x00 && adf_single[2] == 0x00 && adf_single[3] == 0x01);
+    assert(adf_cont[0] == 0x36 && adf_cont[1] == 0x00 && adf_cont[2] == 0x00 && adf_cont[3] == 0x00);
+    printf("[PASS] ADF 模式指令 (单张 34 00 00 01 / 连续进纸 36 00 00 00) 校验通过\n");
+
+    // 3c. Verify continuous per-sheet buffer release CDB (SEND 0x2A/0x80/0xA2, len=2)
+    uint8_t rel_cdb[12] = {0};
+    sc6012u_build_release_page_cdb(rel_cdb);
+    assert(rel_cdb[0] == 0x2A && rel_cdb[2] == 0x80 && rel_cdb[4] == 0xA2 && rel_cdb[8] == 0x02);
+    printf("[PASS] 连续进纸单页释放指令 (SEND 0x2A/0x80/0xA2 len=2) 校验通过\n");
+
     // 4. Verify IOKit USB scanner presence query doesn't crash
     bool present = sc6012u_is_device_present();
     printf("[INFO] IOKit USB 探测 (VID=0x%04X, PID=0x%04X): %s\n",
@@ -138,6 +152,8 @@ static int run_scan(int argc, char **argv) {
     int dpi = 200;
     sc6012u_color_mode_t mode = SC6012U_MODE_RGB;
     bool duplex = false;
+    bool continuous = false;
+    int max_sheets = 0; // 0 = unlimited when continuous, else 1
     const char *out_prefix = "scan_page";
 
     for (int i = 2; i < argc; i++) {
@@ -150,6 +166,10 @@ static int run_scan(int argc, char **argv) {
             else mode = SC6012U_MODE_RGB;
         } else if (strcmp(argv[i], "--duplex") == 0) {
             duplex = true;
+        } else if (strcmp(argv[i], "--continuous") == 0) {
+            continuous = true;
+        } else if (strcmp(argv[i], "--max-sheets") == 0 && i + 1 < argc) {
+            max_sheets = atoi(argv[++i]);
         } else if (strcmp(argv[i], "--out") == 0 && i + 1 < argc) {
             out_prefix = argv[++i];
         }
@@ -175,6 +195,7 @@ static int run_scan(int argc, char **argv) {
     p.brightness = 128;
     p.contrast = 128;
     p.threshold = 128;
+    p.continuous = continuous;
 
     int rc = sc6012u_set_window(h, &p);
     if (rc != SC6012U_OK) {
@@ -190,28 +211,56 @@ static int run_scan(int argc, char **argv) {
         return 1;
     }
 
-    rc = sc6012u_wait_scan_ready(h, 30000);
-    if (rc != SC6012U_OK) fprintf(stderr, "等待扫描仪就绪失败: %d\n", rc);
+    int sheet = 0;
     int sides = duplex ? 2 : 1;
-    for (int side = 0; rc == SC6012U_OK && side < sides; side++) {
-        sc6012u_page_t page;
-        rc = sc6012u_read_page(h, (uint8_t)side, &p, &page);
-        if (rc != SC6012U_OK) {
-            fprintf(stderr, "第 %d 面读取失败: %d (%zu/%zu 字节)\n", side + 1, rc,
-                    page.received_bytes, page.info.total_bytes);
+    while (true) {
+        sheet++;
+        rc = sc6012u_wait_scan_ready(h, 30000);
+        if (rc == SC6012U_ERR_NO_PAPER && sheet > 1) {
+            printf("连续扫描完成，共扫描 %d 张纸。\n", sheet - 1);
+            rc = SC6012U_OK;
             break;
         }
-        char fname[1024];
-        const char *ext = mode == SC6012U_MODE_RGB ? "ppm" : mode == SC6012U_MODE_GRAY ? "pgm" : "pbm";
-        int n = snprintf(fname, sizeof(fname), "%s_side%d.%s", out_prefix, side + 1, ext);
-        if (n < 0 || (size_t)n >= sizeof(fname) || !write_pnm(fname, &page, mode)) {
-            fprintf(stderr, "第 %d 面文件写入失败\n", side + 1);
-            rc = SC6012U_ERR_IO;
-        } else {
-            printf("已保存: %s (%u×%u, USB 接收 %zu 字节)\n", fname, page.info.width,
-                   page.info.lines, page.received_bytes);
+        if (rc != SC6012U_OK) {
+            fprintf(stderr, "第 %d 张等待扫描仪就绪失败: %d\n", sheet, rc);
+            break;
         }
-        free(page.pixels);
+        for (int side = 0; rc == SC6012U_OK && side < sides; side++) {
+            sc6012u_page_t page;
+            rc = sc6012u_read_page(h, (uint8_t)side, &p, &page);
+            if (rc != SC6012U_OK) {
+                fprintf(stderr, "第 %d 张第 %d 面读取失败: %d (%zu/%zu 字节)\n", sheet, side + 1, rc,
+                        page.received_bytes, page.info.total_bytes);
+                break;
+            }
+            char fname[1024];
+            const char *ext = mode == SC6012U_MODE_RGB ? "ppm" : mode == SC6012U_MODE_GRAY ? "pgm" : "pbm";
+            int n = snprintf(fname, sizeof(fname), "%s_s%03d_side%d.%s", out_prefix, sheet, side + 1, ext);
+            if (n < 0 || (size_t)n >= sizeof(fname) || !write_pnm(fname, &page, mode)) {
+                fprintf(stderr, "第 %d 张第 %d 面文件写入失败\n", sheet, side + 1);
+                rc = SC6012U_ERR_IO;
+            } else {
+                printf("已保存: %s (%u×%u, USB 接收 %zu 字节)\n", fname, page.info.width,
+                       page.info.lines, page.received_bytes);
+            }
+            free(page.pixels);
+        }
+        if (rc != SC6012U_OK) break;
+        if (!continuous) break;
+        rc = sc6012u_release_page(h);
+        if (rc == SC6012U_ERR_NO_PAPER) {
+            printf("连续扫描完成，共扫描 %d 张纸。\n", sheet);
+            rc = SC6012U_OK;
+            break;
+        }
+        if (rc != SC6012U_OK) {
+            fprintf(stderr, "第 %d 张释放缓存失败: %d\n", sheet, rc);
+            break;
+        }
+        if (max_sheets > 0 && sheet >= max_sheets) {
+            printf("已达到最大测试张数 (%d 张)，停止连续进纸。\n", max_sheets);
+            break;
+        }
     }
 
     int eject_rc = sc6012u_eject_paper(h);
